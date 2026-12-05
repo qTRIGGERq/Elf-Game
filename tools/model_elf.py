@@ -3,6 +3,7 @@ from meshkit import *
 SKIN, DRESS, DRESS2, PURPLE, LAV, SILVER, BOOT = "#f7e8e4", "#1c1726", "#2c2439", "#6a2fa3", "#b79bdc", "#cdd0de", "#18131f"
 SOLE, LEATHER = "#0e0a14", "#2b1d16"
 Y = lambda p: p[1]
+SKIRT = {"r1": .255, "r2": .275}
 
 # профиль головы: почти сфера (суперэллипс) с мягкой скулой и маленьким подбородком
 H0, HA, HR = 1.452, .112, .105
@@ -33,14 +34,14 @@ def build_skeleton():
 
 def torso_r(y):
     ty = [.76, .80, .86, .92, .97, 1.05, 1.14, 1.21, 1.26, 1.30, 1.33, 1.36]
-    return (float(np.interp(y, ty, [.100, .128, .130, .102, .076, .088, .098, .100, .096, .072, .040, .030])), float(np.interp(y, ty, [.082, .098, .100, .078, .062, .068, .078, .078, .072, .052, .034, .028])))
+    return (float(np.interp(y, ty, [.100, .128, .130, .102, .076, .090, .104, .116, .126, .098, .050, .032])), float(np.interp(y, ty, [.082, .098, .100, .078, .062, .068, .078, .078, .072, .052, .034, .028])))
 
 
 def torso_pt(th, y, off=0.0):
     """Точка поверхности торса: талия, бёдра, грудь спереди, ягодицы сзади."""
     rx, rz = torso_r(y); rx += off; rz += off; x = rx * math.sin(th); z = rz * math.cos(th)
     if z > 0:
-        g = math.exp(-(((abs(x) - .050) / .034) ** 2 + ((y - 1.135) / .040) ** 2)); z += .032 * g
+        g = math.exp(-(((abs(x) - .052) / .038) ** 2 + ((y - 1.14) / .046) ** 2)); z += .050 * g
     else:
         z -= .024 * math.exp(-((y - .83) / .055) ** 2) * abs(math.cos(th))
     return (x, y, z)
@@ -83,6 +84,23 @@ def build_elf():
     body.torus((0, .886, 0), (.095, .084), .0065, 22, 8, SILVER, {"Hips": 1})            # цепь-пояс
     body.ellipsoid((.075, .84, .092), (.012, .022, .007), nu=8, nv=6, col=PURPLE, wf={"Hips": 1}, glow=.8)   # подвеска-камень
     body.ellipsoid((0, 1.188, .090), (.011, .016, .006), nu=10, nv=7, col="#b05cff", wf={"Chest": 1}, glow=1.0)  # брошь
+    # --- плечевой пояс: соединяет торс с руками ---
+    for sd, sg in (("L", 1), ("R", -1)):
+        def w_sh(p, sd=sd):
+            t = sst(.05, .13, abs(p[0])); return {"Chest": 1 - t, "Clav" + sd: t * .6, "Arm" + sd: t * .4}
+        body.tube([(sg * .035, 1.292, 0), (sg * .09, 1.272, 0), (sg * .15, 1.245, 0)], [.036, .036, .035], 14, SKIN, w_sh, ref=(0, 0, 1), caps=(False, False))
+    # --- шорты под юбкой: закрывают низ ---
+    SHORT, SHORT2 = "#1e1829", PURPLE
+    def w_pelv(p):
+        a = sst(.86, .70, p[1]) * sst(.02, .08, abs(p[0])); sd = "L" if p[0] > 0 else "R"
+        return {"Hips": 1 - a, "UpLeg" + sd: a}
+    R_, S_ = 10, 40; G = np.zeros((R_, S_, 3))
+    for j in range(S_):
+        th = 2 * math.pi * j / S_
+        for i in range(R_):
+            y = .93 - (.93 - .70) * i / (R_ - 1); x, yy, z = torso_pt(th, max(y, .80), .010); k_ = 1 - .12 * sst(.80, .70, y); G[i, j] = (x * k_, y, z * k_)
+    body.grid(G, SHORT, w_pelv)
+    body.grid(np.array([G[-1], [(0, .70, 0)] * S_]), SHORT, w_pelv, outward=(0, -1, 0))
     # --- шея, чокер ---
     nys = np.linspace(1.30, 1.37, 5)
     body.tube([(0, y, 0) for y in nys], [.029] * 5, 14, SKIN, chain(Y, [("Head", 9), ("Neck", 1.34), ("Chest", 1.27)], .02), caps=(False, False))
@@ -153,16 +171,16 @@ def build_elf():
             vals = {k: max(0, math.cos(th - a)) ** 2 for k, a in ws.items()}; tot = sum(vals.values()) or 1
             for k, v in vals.items(): out[k] = sh * v / tot
         return out
-    def skirt(y0, y1, r0, r1, cols, pleats, amp, wob):
-        R_, S_ = 12, 72; G = np.zeros((R_, S_, 3))
+    def skirt(y0, y1, prof, pleats, amp, wob):
+        R_, S_ = 14, 72; G = np.zeros((R_, S_, 3))
         for j in range(S_):
             th = 2 * math.pi * j / S_; hem = y1 + wob * math.sin(2 * th)
             for i in range(R_):
-                s = i / (R_ - 1); r = r0 + (r1 - r0) * s ** .85; r *= 1 + amp * s * math.cos(pleats * th)
-                G[i, j] = (r * math.sin(th) * 1.0, y0 + (hem - y0) * s, r * math.cos(th) * .96)
+                s = i / (R_ - 1); y = y0 + (hem - y0) * s; r = prof(y) * (1 + amp * s * math.cos(pleats * th))
+                G[i, j] = (r * math.sin(th), y, r * math.cos(th) * .96)
         return G
-    body.grid(skirt(.90, .715, .128, .205, 0, 16, .04, .008), lambda p: PURPLE if p[1] < .722 else mixc(DRESS, DRESS2, sst(.85, .72, p[1])), skirt_w, closed=True, glow=lambda p: .3 if p[1] < .722 else 0)
-    body.grid(skirt(.86, .676, .132, .222, 0, 24, .03, .006), lambda p: mixc("#e8def5", "#3a2358", sst(.69, .79, p[1])), skirt_w, closed=True)
+    body.grid(skirt(.90, .715, smooth([.715, .80, .86, .90], [SKIRT["r1"], .205, .165, .118]), 16, .04, .008), lambda p: PURPLE if p[1] < .722 else mixc(DRESS, DRESS2, sst(.85, .72, p[1])), skirt_w, closed=True, glow=lambda p: .3 if p[1] < .722 else 0)
+    body.grid(skirt(.86, .676, smooth([.676, .78, .82, .86], [SKIRT["r2"], .22, .185, .15]), 24, .03, .006), lambda p: mixc("#e8def5", "#3a2358", sst(.69, .79, p[1])), skirt_w, closed=True)
     for sg in (1, -1):    # бант на спине
         body.ellipsoid((sg * .04, .93, -.098), (.012, .05, .026), axis=(sg, .25, 0), nu=10, nv=7, col=PURPLE, wf={"Hips": 1}, ref=(0, 0, 1))
     body.ellipsoid((0, .93, -.1), (.014, .016, .014), nu=8, nv=6, col=LAV, wf={"Hips": 1})
@@ -173,6 +191,8 @@ def build_elf():
     for sd, sg in (("L", 1), ("R", -1)):
         wl = chain(Y, [("UpLeg" + sd, 9), ("Leg" + sd, .47), ("Foot" + sd, .10)], .045)
         body.tube([(sg * .085, y, 0) for y in fine], [rad(y) for y in fine], 20, SKIN, wl, caps=(True, False))
+        fy = np.linspace(.845, .635, 7)
+        body.tube([(sg * .085, y, 0) for y in fy], [rad(y) + .012 for y in fy], 20, lambda p: PURPLE if p[1] < .655 else SHORT, wl, caps=(False, False), glow=lambda p: .25 if p[1] < .655 else 0)
         sy = np.linspace(.575, .115, 24)
         body.tube([(sg * .085, y, 0) for y in sy], [rad(y) + .0035 for y in sy], 24, DRESS, wl, caps=(False, False),
                   qcol=lambda i, j: "#8a7490" if (i % 2 == 0 and j % 2 == 0) else "#14101b")                                  # сетчатый чулок

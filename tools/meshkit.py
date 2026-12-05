@@ -55,7 +55,7 @@ def chain(coord, spec, bz=0.04):
 class SM:
     def __init__(s, skel=None): s.skel = skel; s.ch = []
 
-    def grid(s, G, col="#ffffff", wf=None, closed=True, flat=False, qcol=None, center=None, outward=None, flip=None, glow=0.0):
+    def grid(s, G, col="#ffffff", wf=None, closed=True, flat=False, qcol=None, center=None, outward=None, flip=None, glow=0.0, inward=False):
         G = np.asarray(G, float); R, S, _ = G.shape; nc = S if closed else S - 1
         ii, jj = np.meshgrid(np.arange(R - 1), np.arange(nc), indexing="ij"); ii = ii.ravel(); jj = jj.ravel()
         a = ii * S + jj; b = ii * S + (jj + 1) % S; c = (ii + 1) * S + jj; d = (ii + 1) * S + (jj + 1) % S
@@ -69,6 +69,7 @@ class SM:
                 ctr = (P[TR[:, 0]] + P[TR[:, 1]] + P[TR[:, 2]]) / 3
                 tot = np.einsum("ij,ij->i", fn, ctr - cen[qi]).sum()
             flip = tot < 0
+        if inward: flip = not flip
         if flip: TR = TR[:, [0, 2, 1]]; fn = -fn
         Na = np.zeros_like(P)
         for k in range(3): np.add.at(Na, TR[:, k], fn)

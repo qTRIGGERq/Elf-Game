@@ -68,9 +68,9 @@ def jump_pose(u, mv, lead):
     return P
 
 def skirt_follow(P):
-    """Юбка следует за ногами: подол поднимается не меньше, чем бедро (иначе ноги прошивают ткань)."""
-    aL = -P.get("UpLegL", (0, 0, 0))[0]; aR = -P.get("UpLegR", (0, 0, 0))[0]
-    zL = max(0.0, P.get("UpLegL", (0, 0, 0))[2]); zR = max(0.0, -P.get("UpLegR", (0, 0, 0))[2])
-    P["SkirtF"] = (-1.3 * max(0, max(aL, aR)) - .03, 0, 0); P["SkirtB"] = (1.2 * max(0, max(-aL, -aR)), 0, 0)
-    P["SkirtL"] = (-1.15 * aL, 0, 1.0 * zL); P["SkirtR"] = (-1.15 * aR, 0, -1.0 * zR)
+    """Юбка следует за ногами. Коэффициенты подобраны перебором: минимум растяжения ткани и пересечений с ногами."""
+    ul = P.get("UpLegL", (0, 0, 0)); ur = P.get("UpLegR", (0, 0, 0)); aL, aR = -ul[0], -ur[0]
+    P["SkirtF"] = (-.32 * max(0, max(aL, aR)) - .03, 0, 0)
+    P["SkirtB"] = (.43 * max(0, max(-aL, -aR)) - .31 * max(0, min(aL, aR)), 0, 0)
+    P["SkirtL"] = (-.455 * aL, 0, .69 * max(0, ul[2])); P["SkirtR"] = (-.455 * aR, 0, -.69 * max(0, -ur[2]))
     return P

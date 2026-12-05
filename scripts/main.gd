@@ -1,81 +1,25 @@
 extends Node3D
 ## Elf Meadow — стилизованный экшен: toon-графика, скелетная анимация, лук с IK, враги с ИИ.
 
-const R := 220.0
+const R := 250.0
 const CELL := 2.5
 const MODELS := "res://assets/models/"
 const SHADERS := "res://shaders/"
 const MAX_HP := 100.0
-const FOE_TARGET := 12
+const FOE_TARGET := 16
 const AIM_TURN := 1.1
 const GRASS_CHUNK := 40.0
 const ST_IDLE := 0
 const ST_INVEST := 1
 const ST_CHASE := 2
-
-
-## Обёртка над Skeleton3D: сброс/применение поз, IK, позиции костей.
-class Rig:
-	var sk: Skeleton3D
-	var idx := {}
-	var rest := {}
-
-	func setup(s: Skeleton3D) -> void:
-		sk = s
-		for i in s.get_bone_count():
-			var n := s.get_bone_name(i)
-			idx[n] = i
-			rest[n] = s.get_bone_rest(i)
-
-	func clear() -> void:
-		for n in idx:
-			sk.set_bone_pose_rotation(idx[n], Quaternion.IDENTITY)
-			sk.set_bone_pose_position(idx[n], rest[n].origin)
-
-	func apply(pose: Dictionary) -> void:
-		for k in pose:
-			if idx.has(k):
-				sk.set_bone_pose_rotation(idx[k], Quaternion.from_euler(pose[k]))
-
-	func off(b: String, o: Vector3) -> void:
-		if idx.has(b):
-			sk.set_bone_pose_position(idx[b], rest[b].origin + o)
-
-	func wpos(b: String) -> Vector3:
-		return sk.global_transform * sk.get_bone_global_pose(idx[b]).origin
-
-	## Двухзвенный IK: up -> lo -> hd достаёт точку target (в пространстве скелета), pole задаёт сторону локтя.
-	func ik2(up: String, lo: String, hd: String, target: Vector3, pole: Vector3, w: float) -> void:
-		var iu: int = idx[up]
-		var il: int = idx[lo]
-		var par := sk.get_bone_parent(iu)
-		var pg := sk.get_bone_global_pose(par).basis
-		var s0 := sk.get_bone_global_pose(iu).origin
-		var ru: Vector3 = rest[lo].origin
-		var rl: Vector3 = rest[hd].origin
-		var a := ru.length()
-		var b := rl.length()
-		var d := target - s0
-		var l := clampf(d.length(), 0.05, (a + b) * 0.999)
-		var u := d.normalized()
-		var ca := clampf((a * a + l * l - b * b) / (2.0 * a * l), -1.0, 1.0)
-		var sa := sqrt(1.0 - ca * ca)
-		var pv := pole - s0
-		pv -= u * pv.dot(u)
-		pv = pv.normalized() if pv.length() > 0.00001 else Vector3.DOWN
-		var e := s0 + u * (a * ca) + pv * (a * sa)
-		var du := (e - s0).normalized()
-		var dl := (s0 + u * l - e).normalized()
-		var qu := Quaternion(ru.normalized(), pg.inverse() * du)
-		sk.set_bone_pose_rotation(iu, sk.get_bone_pose_rotation(iu).slerp(qu, w))
-		var ug := sk.get_bone_global_pose(iu).basis
-		var ql := Quaternion(rl.normalized(), ug.inverse() * dl)
-		sk.set_bone_pose_rotation(il, sk.get_bone_pose_rotation(il).slerp(ql, w))
+const Rig = preload("res://scripts/rig.gd")
+const CaveScript = preload("res://scripts/cave.gd")
+const CAVE_POS := Vector3(-125.0, 0.0, 100.0)
 
 
 class Foe:
 	var node: Node3D
-	var rig: Rig
+	var rig
 	var kind := "wolf"
 	var hp := 3
 	var max_hp := 3
@@ -176,6 +120,33 @@ var charge := 0.0
 var fire_cd := 0.0
 var foe_t := 6.0
 
+var cave
+var cave_h := 0.0
+var wenv: WorldEnvironment
+var shake := 0.0
+var cam_y := 0.0
+var pose_s := {}
+var hips_s := 0.0
+var inv_t := 0.0
+var dash_t := 0.0
+var dash_cd := 0.0
+var dash_dir := Vector3.ZERO
+var skid_t := 0.0
+var skid_dir := Vector3.ZERO
+var skid_v := 0.0
+var skid_dust_t := 0.0
+var run_t := 0.0
+var last_dir := Vector3.ZERO
+var last_speed := 0.0
+var step_ph_prev := 0
+var fade_rect: ColorRect
+var msg_label: Label
+var msg_t := 0.0
+var boss_name: Label
+var boss_bar_bg: ColorRect
+var boss_bar_fill: ColorRect
+var boss_tick: ColorRect
+
 var hp_fill: ColorRect
 var kills_label: Label
 var hint_label: Label
@@ -189,6 +160,7 @@ func _ready() -> void:
 	noise.seed = 7
 	noise.frequency = 0.012
 	noise.fractal_octaves = 3
+	cave_h = _hgt_raw(CAVE_POS.x, CAVE_POS.z)
 	world = self
 	get_viewport().msaa_3d = Viewport.MSAA_4X
 	_make_fx_textures()
@@ -214,9 +186,11 @@ func _ready() -> void:
 	_scatter()
 	_build_player()
 	_build_hud()
-	for i in 7:
+	cave = CaveScript.new()
+	cave.setup(self)
+	for i in 9:
 		_spawn_foe("wolf", _rand_pos(35.0, 140.0))
-	for i in 5:
+	for i in 7:
 		_spawn_foe("goblin", _rand_pos(35.0, 140.0))
 	Input.mouse_mode = Input.MOUSE_MODE_CAPTURED
 	print("Elf Meadow: мир построен, препятствий: ", obstacles.size(), ", врагов: ", foes.size())
@@ -333,11 +307,12 @@ func _setup_environment() -> void:
 	env.adjustment_saturation = 1.18
 	var we := WorldEnvironment.new()
 	we.environment = env
+	wenv = we
 	world.add_child(we)
 
 
 # ---------- Земля ----------
-func hgt(x: float, z: float) -> float:
+func _hgt_raw(x: float, z: float) -> float:
 	var d := Vector2(x, z).length()
 	var h := noise.get_noise_2d(x, z) * 6.0 * smoothstep(8.0, 35.0, d)
 	h += smoothstep(100.0, 215.0, d) * 40.0 + maxf(d - 215.0, 0.0) * 0.3
@@ -416,19 +391,20 @@ func _build_terrain() -> void:
 
 
 func _build_mountains() -> void:
+	# Горы стоят далеко за игровой зоной (радиус 190) — пройти сквозь них нельзя.
 	var scenes: Array[PackedScene] = []
 	for i in range(1, 4):
 		scenes.append(_ld(MODELS + "mountain%d.glb" % i))
-	var count := 22
+	var count := 26
 	for i in count:
-		var a := TAU * i / count + randf_range(-0.1, 0.1)
-		var r := randf_range(300.0, 350.0)
+		var a := TAU * i / count + randf_range(-0.08, 0.08)
+		var r := randf_range(400.0, 450.0)
 		var m := _inst(scenes[i % 3])
 		_style(m, mat_prop)
 		m.position = Vector3(cos(a) * r, 12.0, sin(a) * r)
 		m.rotation.y = randf() * TAU
-		var s := randf_range(1.3, 2.2)
-		m.scale = Vector3(s * randf_range(1.0, 1.4), s * randf_range(1.0, 1.5), s)
+		var sxz := randf_range(1.0, 1.5)
+		m.scale = Vector3(sxz * randf_range(0.9, 1.2), randf_range(1.1, 1.9), sxz)
 
 
 func _rand_pos(r0: float, r1: float) -> Vector2:
@@ -447,7 +423,7 @@ func _scatter() -> void:
 	while placed < 150 and tries < 600:
 		tries += 1
 		var p := _rand_pos(12.0, 175.0)
-		if _on_path(p.x, p.y, 4.0):
+		if _on_path(p.x, p.y, 4.0) or _near_cave(p.x, p.y, 17.0):
 			continue
 		var t := _inst(pine if randf() < 0.55 else oak)
 		_style(t, mat_tree)
@@ -459,7 +435,7 @@ func _scatter() -> void:
 		placed += 1
 	for i in 50:
 		var p := _rand_pos(8.0, 160.0)
-		if _on_path(p.x, p.y, 3.0):
+		if _on_path(p.x, p.y, 3.0) or _near_cave(p.x, p.y, 17.0):
 			continue
 		var r := _inst(rock)
 		_style(r, mat_prop)
@@ -505,7 +481,7 @@ func _scatter_ground_cover() -> void:
 			_make_mm(fmesh, xf, Vector3(ox, 0, oz), mat_flower, 85.0)
 
 
-func _make_mm(mesh: Mesh, xfs: Array[Transform3D], at: Vector3, mat: Material, vis: float) -> void:
+func _make_mm(mesh: Mesh, xfs: Array[Transform3D], at: Vector3, mat: Material, vis: float, parent: Node = null) -> void:
 	if xfs.is_empty() or mesh == null:
 		return
 	var mm := MultiMesh.new()
@@ -520,7 +496,7 @@ func _make_mm(mesh: Mesh, xfs: Array[Transform3D], at: Vector3, mat: Material, v
 	mi.material_override = mat
 	mi.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
 	mi.visibility_range_end = vis
-	world.add_child(mi)
+	(parent if parent != null else world).add_child(mi)
 
 
 ## Выталкивает точку из деревьев и камней.
@@ -602,7 +578,7 @@ func _build_hud() -> void:
 	_rect(layer, Color(0.1, 0.05, 0.2, 0.6), Vector2(24, 24), Vector2(328, 34))
 	hp_fill = _rect(layer, Color(0.9, 0.3, 0.45), Vector2(28, 28), Vector2(320, 26))
 	kills_label = _label(layer, "Убито: 0", Vector2(28, 66), 24)
-	hint_label = _label(layer, "WASD — ходьба · Shift — бег · Пробел — прыжок · ПКМ — прицел · ЛКМ (держать) — натянуть тетиву, отпустить — выстрел · F11 — полный экран · Esc — курсор", Vector2(24, 1040), 18)
+	hint_label = _label(layer, "WASD — ходьба · Shift — бег · Пробел — прыжок · Ctrl — уклонение · ПКМ — прицел · ЛКМ (держать) — тетива, отпустить — выстрел · F11 — экран · Esc — курсор", Vector2(24, 1040), 18)
 	death_label = _label(layer, "ТЫ ПОГИБЛА\n\nR — возродиться", Vector2.ZERO, 56)
 	death_label.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
 	death_label.vertical_alignment = VERTICAL_ALIGNMENT_CENTER
@@ -610,12 +586,25 @@ func _build_hud() -> void:
 	for i in 4:
 		cross.append(_rect(layer, Color(1, 1, 1, 0.9), Vector2.ZERO, Vector2(2, 2)))
 	charge_bar = _rect(layer, Color(0.75, 0.45, 1.0, 0.9), Vector2.ZERO, Vector2(0, 6))
+	# полоска здоровья босса сверху экрана (как у Дракона Края / Визера)
+	boss_name = _label(layer, "", Vector2.ZERO, 26)
+	boss_name.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	boss_bar_bg = _rect(layer, Color(0.08, 0.03, 0.12, 0.85), Vector2.ZERO, Vector2(920, 30))
+	boss_bar_fill = _rect(layer, Color(0.75, 0.15, 0.35), Vector2.ZERO, Vector2(912, 22))
+	boss_tick = _rect(layer, Color(1, 1, 1, 0.55), Vector2.ZERO, Vector2(3, 30))
+	for c in [boss_name, boss_bar_bg, boss_bar_fill, boss_tick]:
+		c.visible = false
+	msg_label = _label(layer, "", Vector2.ZERO, 44)
+	msg_label.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	msg_label.visible = false
+	fade_rect = _rect(layer, Color(0, 0, 0, 0.0), Vector2.ZERO, Vector2(1920, 1080))
 
 
 func _update_hud(is_aim: bool, dt: float) -> void:
 	var sz := get_viewport().get_visible_rect().size
 	var c := sz / 2.0
 	hurt_rect.size = sz
+	fade_rect.size = sz
 	hurt_t = maxf(hurt_t - dt, 0.0)
 	hurt_rect.color.a = clampf(hurt_t, 0.0, 0.5) * 0.8
 	hp_fill.size.x = 320.0 * clampf(hp / MAX_HP, 0.0, 1.0)
@@ -635,6 +624,25 @@ func _update_hud(is_aim: bool, dt: float) -> void:
 	charge_bar.visible = drawing and not p_dead
 	charge_bar.position = Vector2(c.x - 40, c.y + 26)
 	charge_bar.size = Vector2(80.0 * charge, 6)
+	var show_boss: bool = cave != null and cave.in_cave and cave.boss.active()
+	var bx := (sz.x - 920.0) * 0.5
+	for n in [boss_name, boss_bar_bg, boss_bar_fill, boss_tick]:
+		n.visible = show_boss
+	if show_boss:
+		var b = cave.boss
+		boss_name.text = b.title
+		boss_name.position = Vector2(bx, 12)
+		boss_name.size = Vector2(920, 36)
+		boss_bar_bg.position = Vector2(bx, 54)
+		boss_bar_fill.position = Vector2(bx + 4, 58)
+		boss_bar_fill.size = Vector2(912.0 * b.ratio(), 22)
+		boss_bar_fill.color = Color(0.75, 0.15, 0.35) if b.phase == 1 else Color(1.0, 0.35 + 0.2 * sin(idle_t * 8.0), 0.1)
+		boss_tick.position = Vector2(bx + 460, 54)
+	msg_t = maxf(msg_t - dt, 0.0)
+	msg_label.visible = msg_t > 0.0
+	msg_label.position = Vector2(0, sz.y * 0.26)
+	msg_label.size = Vector2(sz.x, 70)
+	msg_label.modulate.a = clampf(msg_t, 0.0, 1.0)
 
 
 # ---------- Ввод ----------
@@ -660,11 +668,13 @@ func _input(e: InputEvent) -> void:
 				_fire()
 		elif e.button_index == MOUSE_BUTTON_RIGHT:
 			aiming = e.pressed
-	elif e is InputEventKey and e.pressed:
+	elif e is InputEventKey and e.pressed and not e.echo:
 		if e.keycode == KEY_ESCAPE:
 			Input.mouse_mode = Input.MOUSE_MODE_VISIBLE
 		elif e.keycode == KEY_R and p_dead:
 			_respawn_player()
+		elif e.keycode == KEY_CTRL:
+			_try_dash()
 		elif e.keycode == KEY_F11:
 			var full := DisplayServer.window_get_mode() == DisplayServer.WINDOW_MODE_FULLSCREEN
 			DisplayServer.window_set_mode(DisplayServer.WINDOW_MODE_WINDOWED if full else DisplayServer.WINDOW_MODE_FULLSCREEN)
@@ -678,6 +688,7 @@ func _key(code: Key) -> bool:
 func _process(dt: float) -> void:
 	dt = minf(dt, 0.05)
 	fire_cd = maxf(fire_cd - dt, 0.0)
+	shake = maxf(shake - dt * 2.5, 0.0)
 	if drawing and not p_dead:
 		charge = minf(charge + dt / 0.8, 1.0)
 	var is_aim := (aiming or drawing) and not p_dead
@@ -688,42 +699,56 @@ func _process(dt: float) -> void:
 	nock_fx.emitting = drawing and nocked.visible
 	_update_arrows(dt)
 	_update_foes(dt)
+	if cave != null:
+		cave.update(dt)
 	_update_hud(is_aim, dt)
 
 
 func _update_player(dt: float, is_aim: bool) -> void:
-	if not p_dead:
-		var ix := float(_key(KEY_D) or _key(KEY_RIGHT)) - float(_key(KEY_A) or _key(KEY_LEFT))
-		var iz := float(_key(KEY_W) or _key(KEY_UP)) - float(_key(KEY_S) or _key(KEY_DOWN))
-		var fwd := Vector3(-sin(yaw), 0, -cos(yaw))
-		var right := Vector3(cos(yaw), 0, -sin(yaw))
-		var dir := fwd * iz + right * ix
-		if dir.length() > 0.01:
-			dir = dir.normalized()
-			var speed := 7.5 if _key(KEY_SHIFT) else 3.5
-			if is_aim:
-				speed = 2.2
-			pos += dir * speed * dt
-			if not is_aim:
-				model.rotation.y = lerp_angle(model.rotation.y, atan2(dir.x, dir.z), minf(12.0 * dt, 1.0))
-		if is_aim:
-			model.rotation.y = lerp_angle(model.rotation.y, yaw + PI - AIM_TURN, minf(12.0 * dt, 1.0))
+	inv_t = maxf(inv_t - dt, 0.0)
+	dash_cd = maxf(dash_cd - dt, 0.0)
+	var frozen: bool = cave != null and cave.busy()
+	var in_cave: bool = cave != null and cave.in_cave
+	if not p_dead and not frozen:
+		if dash_t > 0.0:
+			dash_t -= dt
+			var k := 0.4 + 0.6 * clampf(dash_t / 0.42, 0.0, 1.0)
+			pos += dash_dir * 10.0 * k * dt
+			model.rotation.y = lerp_angle(model.rotation.y, atan2(dash_dir.x, dash_dir.z), minf(20.0 * dt, 1.0))
+		elif skid_t > 0.0:
+			skid_t -= dt
+			var k2 := clampf(skid_t / 0.42, 0.0, 1.0)
+			pos += skid_dir * skid_v * k2 * k2 * dt * 2.2
+			model.rotation.y = lerp_angle(model.rotation.y, atan2(skid_dir.x, skid_dir.z), minf(15.0 * dt, 1.0))
+			skid_dust_t -= dt
+			if skid_dust_t <= 0.0:
+				skid_dust_t = 0.06
+				_dust(Vector3(pos.x, pos.y + 0.05, pos.z), 3, 0.55)
+			if _move_input() != Vector3.ZERO:
+				skid_t = 0.0
+		else:
+			_move_normal(dt, is_aim)
 		pos = _push(pos, 0.45)
-		var flat := Vector2(pos.x, pos.z)
-		if flat.length() > 190.0:
-			flat = flat.normalized() * 190.0
-			pos.x = flat.x
-			pos.z = flat.y
+		if in_cave:
+			pos = cave.clamp_pos(pos)
+		else:
+			var flat := Vector2(pos.x, pos.z)
+			if flat.length() > 190.0:
+				flat = flat.normalized() * 190.0
+				pos.x = flat.x
+				pos.z = flat.y
 		regen_t -= dt
 		if regen_t <= 0.0:
 			hp = minf(hp + 3.0 * dt, MAX_HP)
 	var gy := hgt(pos.x, pos.z)
-	if on_ground and not p_dead and _key(KEY_SPACE):
+	if on_ground and not p_dead and not frozen and dash_t <= 0.0 and _key(KEY_SPACE):
 		vy = 6.0
 		on_ground = false
 		air_t = 0.0
 		air_total = 2.0 * vy / 18.0
 		jump_lead = "R" if jump_lead == "L" else "L"
+		land_t = 0.0
+		skid_t = 0.0
 	if on_ground:
 		pos.y = gy
 	else:
@@ -732,8 +757,9 @@ func _update_player(dt: float, is_aim: bool) -> void:
 		pos.y += vy * dt
 		if pos.y <= gy:
 			pos.y = gy
-			if vy < -3.0:
+			if vy < -4.0:
 				land_t = 0.25
+				_dust(Vector3(pos.x, pos.y + 0.05, pos.z), 6, 0.7)
 			vy = 0.0
 			on_ground = true
 	var v := (pos - prev_pos) / maxf(dt, 0.0001)
@@ -838,16 +864,16 @@ func _pose_jump(u: float, mv: float, lead: String) -> Dictionary:
 	return P
 
 
-## Юбка следует за ногами: подол поднимается не меньше бедра, иначе ноги прошивают ткань.
+## Юбка следует за ногами. Коэффициенты подобраны перебором: минимум растяжения ткани и пересечений с ногами.
 func _skirt_follow(P: Dictionary) -> void:
 	var ul: Vector3 = P.get("UpLegL", Vector3.ZERO)
 	var ur: Vector3 = P.get("UpLegR", Vector3.ZERO)
 	var al := -ul.x
 	var ar := -ur.x
-	P["SkirtF"] = Vector3(-1.3 * maxf(0.0, maxf(al, ar)) - 0.03, 0, 0)
-	P["SkirtB"] = Vector3(1.2 * maxf(0.0, maxf(-al, -ar)), 0, 0)
-	P["SkirtL"] = Vector3(-1.15 * al, 0, maxf(0.0, ul.z))
-	P["SkirtR"] = Vector3(-1.15 * ar, 0, -maxf(0.0, -ur.z))
+	P["SkirtF"] = Vector3(-0.32 * maxf(0.0, maxf(al, ar)) - 0.03, 0, 0)
+	P["SkirtB"] = Vector3(0.43 * maxf(0.0, maxf(-al, -ar)) - 0.31 * maxf(0.0, minf(al, ar)), 0, 0)
+	P["SkirtL"] = Vector3(-0.455 * al, 0, 0.69 * maxf(0.0, ul.z))
+	P["SkirtR"] = Vector3(-0.455 * ar, 0, -0.69 * maxf(0.0, -ur.z))
 
 
 func _pose_aim(dl: Vector3) -> Dictionary:
@@ -871,8 +897,9 @@ func _animate_player(dt: float, is_aim: bool) -> void:
 	idle_t += dt
 	var t := clampf((spd - 1.0) / 6.5, 0.0, 1.0)
 	var wk := smoothstep(0.05, 1.2, spd)
-	aw = lerpf(aw, 1.0 if is_aim else 0.0, 1.0 - exp(-9.0 * dt))
-	airw = lerpf(airw, 0.0 if on_ground else 1.0, 1.0 - exp(-14.0 * dt))
+	var aim_on := is_aim and dash_t <= 0.0
+	aw = lerpf(aw, 1.0 if aim_on else 0.0, 1.0 - exp(-9.0 * dt))
+	airw = lerpf(airw, 0.0 if on_ground else 1.0, 1.0 - exp(-20.0 * dt))
 	land_t = maxf(land_t - dt, 0.0)
 	hit_p = maxf(hit_p - dt * 3.0, 0.0)
 
@@ -883,33 +910,58 @@ func _animate_player(dt: float, is_aim: bool) -> void:
 	var dl := (rig.sk.global_transform.basis.inverse() * dw).normalized()
 	if aw > 0.01:
 		P = _mix(P, _pose_aim(dl), aw)
-	var hips_y := (-(0.02 + 0.03 * t) + (0.012 + 0.023 * t) * cos(2.0 * walk_phase)) * wk * (1.0 - aw * 0.7)
+	var hips_y := (-(0.02 + 0.03 * t) + (0.012 + 0.023 * t) * cos(2.0 * walk_phase)) * wk * (1.0 - aw * 0.7) * (1.0 - airw)
 	hips_y -= 0.07 * (land_t / 0.25)
+	if skid_t > 0.0:
+		P = _mix(P, _pose_skid(), smoothstep(0.0, 0.1, skid_t))
+		hips_y = -0.12
+	if dash_t > 0.0:
+		var du := 1.0 - dash_t / 0.42
+		P = _pose_dash(du)
+		hips_y = -0.3 * sin(du * PI)
 	if p_dead:
 		P = {"ArmL": Vector3(0, 0, 0.9), "ArmR": Vector3(0, 0, -0.9), "UpLegL": Vector3(0, 0, 0.15), "UpLegR": Vector3(0, 0, -0.15), "Head": Vector3(-0.2, 0, 0)}
 		hips_y = 0.0
 	_skirt_follow(P)
 	# вторичное движение волос (пружина)
-	var k := 1.0 - exp(-7.0 * dt)
 	var tgt := Vector2(clampf(vl.z * 0.05, -0.6, 0.6) + 0.04 * sin(idle_t * 1.7) + airw * 0.3, clampf(-vl.x * 0.05, -0.5, 0.5))
-	hair_a = hair_a.lerp(tgt, k)
+	hair_a = hair_a.lerp(tgt, 1.0 - exp(-7.0 * dt))
 	hair_b = hair_b.lerp(hair_a, 1.0 - exp(-5.0 * dt))
 	P["HairB1"] = Vector3(hair_a.x, 0, hair_a.y)
 	P["HairB2"] = Vector3(hair_b.x * 0.8, 0, hair_b.y * 0.8)
-	# реакция на удар
 	var sp: Vector3 = P.get("Spine", Vector3.ZERO)
 	P["Spine"] = sp + Vector3(-0.35 * hit_p, 0, 0)
 	var hd: Vector3 = P.get("Head", Vector3.ZERO)
 	P["Head"] = hd + Vector3(-0.3 * hit_p, 0, 0)
 
+	# Сглаживание поз: убирает «дрожание» при сериях прыжков и резких сменах состояния.
+	var ks := 1.0 - exp(-24.0 * dt)
+	for k in P:
+		var tv: Vector3 = P[k]
+		var cur: Vector3 = pose_s.get(k, tv)
+		pose_s[k] = cur.lerp(tv, ks)
+	for k in pose_s.keys():
+		if not P.has(k):
+			var old: Vector3 = pose_s[k]
+			pose_s[k] = old.lerp(Vector3.ZERO, ks)
+	hips_s = lerpf(hips_s, hips_y, ks)
 	rig.clear()
-	rig.apply(P)
-	rig.off("Hips", Vector3(0, hips_y, 0))
+	rig.apply(pose_s)
+	rig.off("Hips", Vector3(0, hips_s, 0))
 	if aw > 0.01 and not p_dead:
 		_aim_ik(dl)
 	else:
 		bow.visible = false
 		nocked.visible = false
+	# облачка пыли при беге: на каждом касании стопы
+	if on_ground and spd > 5.5 and dash_t <= 0.0 and skid_t <= 0.0:
+		var sph := int(floor(walk_phase / PI))
+		if sph != step_ph_prev:
+			step_ph_prev = sph
+			var foot := rig.wpos("FootL" if sph % 2 == 0 else "FootR")
+			_dust(Vector3(foot.x, pos.y + 0.05, foot.z), 4, 0.5)
+	else:
+		step_ph_prev = int(floor(walk_phase / PI))
 
 
 func _aim_ik(dl: Vector3) -> void:
@@ -941,19 +993,34 @@ func _aim_ik(dl: Vector3) -> void:
 
 func _update_camera(dt: float, is_aim: bool) -> void:
 	var k := 1.0 - exp(-10.0 * dt)
-	cur_dist = lerpf(cur_dist, 2.0 if is_aim else dist, k)
+	var in_c: bool = cave != null and cave.in_cave
+	var tgt_dist := 2.0 if is_aim else dist
+	if in_c and pos.z < -36.0:
+		tgt_dist = minf(tgt_dist, 2.2)
+	cur_dist = lerpf(cur_dist, tgt_dist, k)
 	cur_off = lerpf(cur_off, 0.55 if is_aim else 0.0, k)
 	cur_fov = lerpf(cur_fov, 52.0 if is_aim else 65.0, k)
 	cam.fov = cur_fov
-	pivot.global_position = pos + Vector3(0, 1.35, 0)
+	cam_y = lerpf(cam_y, pos.y, 1.0 - exp(-14.0 * dt))
+	if absf(cam_y - pos.y) > 4.0:
+		cam_y = pos.y
+	pivot.global_position = Vector3(pos.x, cam_y + 1.35, pos.z)
 	pivot.rotation = Vector3(pitch, yaw, 0)
 	cam.position = Vector3(cur_off, 0, cur_dist)
 	cam.rotation = Vector3.ZERO
 	var cp := cam.global_position
-	var gmin := hgt(cp.x, cp.z) + 0.6
-	if cp.y < gmin:
-		cam.global_position = Vector3(cp.x, gmin, cp.z)
-		cam.look_at(pivot.global_position)
+	if in_c:
+		var cc: Vector3 = cave.clamp_cam(cp)
+		if cc != cp:
+			cam.global_position = cc
+			cam.look_at(pivot.global_position)
+	else:
+		var gmin := hgt(cp.x, cp.z) + 0.6
+		if cp.y < gmin:
+			cam.global_position = Vector3(cp.x, gmin, cp.z)
+			cam.look_at(pivot.global_position)
+	cam.h_offset = randf_range(-1.0, 1.0) * shake * 0.12
+	cam.v_offset = randf_range(-1.0, 1.0) * shake * 0.12
 
 
 # ---------- Магические эффекты ----------
@@ -987,7 +1054,7 @@ func _ramp(a: Color, b: Color, c: Color) -> Gradient:
 	return g
 
 
-func _particles(amount: int, life: float, radius: float, vmin: float, vmax: float, size: float, ramp: Gradient, grav: Vector3, world_space: bool) -> CPUParticles3D:
+func _particles(amount: int, life: float, radius: float, vmin: float, vmax: float, size: float, ramp: Gradient, grav: Vector3, world_space: bool, add_blend: bool = true, grow: bool = false) -> CPUParticles3D:
 	var p := CPUParticles3D.new()
 	p.amount = amount
 	p.lifetime = life
@@ -1007,13 +1074,17 @@ func _particles(amount: int, life: float, radius: float, vmin: float, vmax: floa
 	m.billboard_mode = BaseMaterial3D.BILLBOARD_PARTICLES
 	m.vertex_color_use_as_albedo = true
 	m.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
-	m.blend_mode = BaseMaterial3D.BLEND_MODE_ADD
+	m.blend_mode = BaseMaterial3D.BLEND_MODE_ADD if add_blend else BaseMaterial3D.BLEND_MODE_MIX
 	m.albedo_texture = soft_tex
 	p.material_override = m
 	p.color_ramp = ramp
 	var c := Curve.new()
-	c.add_point(Vector2(0, 1.0))
-	c.add_point(Vector2(1, 0.0))
+	if grow:
+		c.add_point(Vector2(0, 0.4))
+		c.add_point(Vector2(1, 1.5))
+	else:
+		c.add_point(Vector2(0, 1.0))
+		c.add_point(Vector2(1, 0.0))
 	p.scale_amount_curve = c
 	return p
 
@@ -1111,13 +1182,19 @@ func _update_arrows(dt: float) -> void:
 		var p0 := n.position
 		var p1 := p0 + v * dt
 		var hit := false
+		var dmg := 2 + int(float(a["charge"]) * 3.2)
 		for f in foes:
 			if f.dead:
 				continue
 			if _seg_dist(p0, p1, f.node.position + Vector3(0, f.cy, 0)) < f.radius:
-				_damage_foe(f, 1 + int(float(a["charge"]) * 2.0), v.normalized(), a["origin"])
+				_damage_foe(f, dmg, v.normalized(), a["origin"])
 				hit = true
 				break
+		if not hit and cave != null and cave.in_cave:
+			var bh: int = cave.boss.hit_test(p0, p1)
+			if bh > 0:
+				cave.boss.take_damage(float(dmg) * (1.5 if bh == 2 else 1.0))
+				hit = true
 		if hit:
 			_burst(p1, Color(0.6, 0.9, 1.0), 26)
 			n.queue_free()
@@ -1162,25 +1239,28 @@ func _spawn_foe(kind: String, p: Vector2) -> void:
 	f.rig = c["rig"]
 	f.mats = c["mats"]
 	var top := 1.3
+	var sc := 1.5
 	if kind == "wolf":
-		f.hp = 3
-		f.speed = 5.5
-		f.dmg = 10.0
-		f.reach = 1.4
-		f.radius = 0.7
-		f.cy = 0.6
-		f.aggro = 18.0
+		sc = 1.6
+		f.hp = 8
+		f.speed = 6.0
+		f.dmg = 12.0
+		f.reach = 2.3
+		f.radius = 1.1
+		f.cy = 0.95
+		f.aggro = 20.0
 		f.atk_len = 0.35
 		f.hit_at = 0.12
 		top = 1.15
 	else:
-		f.hp = 6
-		f.speed = 2.8
-		f.dmg = 18.0
-		f.reach = 1.7
-		f.radius = 0.55
-		f.cy = 0.7
-		f.aggro = 13.0
+		sc = 1.5
+		f.hp = 14
+		f.speed = 3.0
+		f.dmg = 20.0
+		f.reach = 2.6
+		f.radius = 0.85
+		f.cy = 1.05
+		f.aggro = 14.0
 		f.atk_len = 0.55
 		f.hit_at = 0.2
 		top = 1.5
@@ -1192,6 +1272,7 @@ func _spawn_foe(kind: String, p: Vector2) -> void:
 			_style_char(club, [])
 			ba.add_child(club)
 			club.rotation.x = 0.9
+	f.node.scale = Vector3.ONE * sc
 	f.max_hp = f.hp
 	f.mark = Label3D.new()
 	f.mark.text = "!"
@@ -1362,7 +1443,7 @@ func _update_foe(f: Foe, dt: float) -> void:
 
 
 func _anim_wolf(f: Foe, dt: float) -> void:
-	var r := f.rig
+	var r: Rig = f.rig
 	if r.sk == null:
 		return
 	var spd := f.spd_now
@@ -1419,7 +1500,7 @@ func _anim_wolf(f: Foe, dt: float) -> void:
 
 
 func _anim_goblin(f: Foe, dt: float) -> void:
-	var r := f.rig
+	var r: Rig = f.rig
 	if r.sk == null:
 		return
 	var spd := f.spd_now
@@ -1491,25 +1572,131 @@ func _damage_foe(f: Foe, dmg: int, dir: Vector3, origin: Vector3) -> void:
 
 
 func _hurt_player(dmg: float, dir: Vector3) -> void:
-	if p_dead:
+	if p_dead or inv_t > 0.0:
 		return
 	hp -= dmg
 	hurt_t = 0.5
 	hit_p = 1.0
 	regen_t = 6.0
-	pos += dir * 0.7
+	pos += dir * (0.7 if dmg < 25.0 else 1.6)
+	shake = maxf(shake, 0.3 + dmg * 0.01)
 	if hp <= 0.0:
 		hp = 0.0
 		p_dead = true
 		drawing = false
 		aiming = false
 		charge = 0.0
+		dash_t = 0.0
+		skid_t = 0.0
 
 
 func _respawn_player() -> void:
+	if cave != null:
+		cave.reset_all()
 	hp = MAX_HP
 	p_dead = false
 	pos = Vector3(_path_x(0.0), hgt(_path_x(0.0), 0.0), 0.0)
 	prev_pos = pos
+	vel_s = Vector3.ZERO
 	model.rotation.x = 0.0
 	on_ground = true
+	dash_t = 0.0
+	skid_t = 0.0
+	inv_t = 1.0
+
+
+func hgt(x: float, z: float) -> float:
+	if x > 500.0:
+		return 0.0
+	var h := _hgt_raw(x, z)
+	var dc := Vector2(x - CAVE_POS.x, z - CAVE_POS.z).length()
+	if dc < 18.0:
+		h = lerpf(cave_h, h, smoothstep(9.0, 18.0, dc))
+	return h
+
+
+func _near_cave(x: float, z: float, r: float) -> bool:
+	return Vector2(x - CAVE_POS.x, z - CAVE_POS.z).length() < r
+
+
+func show_msg(text: String, dur: float) -> void:
+	msg_label.text = text
+	msg_t = dur
+	msg_label.visible = true
+
+
+func _try_dash() -> void:
+	if p_dead or dash_cd > 0.0 or not on_ground or dash_t > 0.0 or (cave != null and cave.busy()):
+		return
+	var d := _move_input()
+	if d == Vector3.ZERO:
+		d = -Vector3(sin(model.rotation.y), 0, cos(model.rotation.y))
+	dash_dir = d
+	dash_t = 0.42
+	inv_t = 0.45
+	dash_cd = 0.9
+	skid_t = 0.0
+	_dust(Vector3(pos.x, pos.y + 0.05, pos.z), 7, 0.8)
+
+
+func _move_input() -> Vector3:
+	var ix := float(_key(KEY_D) or _key(KEY_RIGHT)) - float(_key(KEY_A) or _key(KEY_LEFT))
+	var iz := float(_key(KEY_W) or _key(KEY_UP)) - float(_key(KEY_S) or _key(KEY_DOWN))
+	var fwd := Vector3(-sin(yaw), 0, -cos(yaw))
+	var right := Vector3(cos(yaw), 0, -sin(yaw))
+	var d := fwd * iz + right * ix
+	return d.normalized() if d.length() > 0.01 else Vector3.ZERO
+
+
+func _move_normal(dt: float, is_aim: bool) -> void:
+	var dir := _move_input()
+	if dir != Vector3.ZERO:
+		var speed := 7.5 if _key(KEY_SHIFT) else 3.5
+		if is_aim:
+			speed = 2.2
+		pos += dir * speed * dt
+		if not is_aim:
+			model.rotation.y = lerp_angle(model.rotation.y, atan2(dir.x, dir.z), minf(12.0 * dt, 1.0))
+		last_dir = dir
+		last_speed = speed
+		run_t = run_t + dt if speed > 6.0 else 0.0
+	else:
+		# Остановка после бега: скольжение с облаком пыли (как у Кли)
+		if run_t > 0.35 and on_ground and last_speed > 6.0:
+			skid_t = 0.42
+			skid_dir = last_dir
+			skid_v = last_speed
+			skid_dust_t = 0.0
+			_dust(Vector3(pos.x, pos.y + 0.05, pos.z), 9, 1.1)
+		run_t = 0.0
+	if is_aim:
+		model.rotation.y = lerp_angle(model.rotation.y, yaw + PI - AIM_TURN, minf(12.0 * dt, 1.0))
+
+
+func _pose_skid() -> Dictionary:
+	return {
+		"Spine": Vector3(-0.25, 0, 0), "Chest": Vector3(-0.15, 0, 0), "Head": Vector3(0.1, 0, 0),
+		"UpLegL": Vector3(-0.9, 0, 0.12), "LegL": Vector3(0.9, 0, 0), "FootL": Vector3(0.1, 0, 0),
+		"UpLegR": Vector3(0.4, 0, -0.1), "LegR": Vector3(0.3, 0, 0), "FootR": Vector3(0.6, 0, 0),
+		"ArmL": Vector3(-0.3, 0, 0.9), "ForeL": Vector3(-0.3, 0, 0), "ArmR": Vector3(-0.2, 0, -0.9), "ForeR": Vector3(-0.3, 0, 0)}
+
+
+func _pose_dash(u: float) -> Dictionary:
+	var c := sin(u * PI)
+	return {
+		"Spine": Vector3(0.9 * c + 0.2, 0, 0), "Chest": Vector3(0.5 * c, 0, 0), "Neck": Vector3(-0.4 * c, 0, 0), "Head": Vector3(-0.5 * c, 0, 0),
+		"UpLegL": Vector3(-1.3 * c - 0.2, 0, 0.1), "LegL": Vector3(1.5 * c, 0, 0), "UpLegR": Vector3(-0.6 * c, 0, -0.1), "LegR": Vector3(1.2 * c, 0, 0),
+		"ArmL": Vector3(-0.4, 0, 0.4), "ForeL": Vector3(-1.2 * c, 0, 0), "ArmR": Vector3(-0.4, 0, -0.4), "ForeR": Vector3(-1.2 * c, 0, 0)}
+
+
+## Облачко пыли (бег, прыжки, скольжение, удары босса).
+func _dust(at: Vector3, amount: int, size: float) -> void:
+	var ramp := _ramp(Color(0.84, 0.76, 0.62, 0.65), Color(0.84, 0.76, 0.62, 0.4), Color(0.84, 0.76, 0.62, 0.0))
+	var p := _particles(amount, 0.7, 0.2 * size, 0.4, 1.6 * size, 0.45 * size, ramp, Vector3(0, 0.25, 0), true, false, true)
+	p.one_shot = true
+	p.explosiveness = 0.9
+	p.spread = 80.0
+	p.position = at
+	world.add_child(p)
+	p.emitting = true
+	get_tree().create_timer(1.3).timeout.connect(p.queue_free)
